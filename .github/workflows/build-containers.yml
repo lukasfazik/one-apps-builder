@@ -1,0 +1,54 @@
+# Copyright 2025 Lukáš Fázik
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Mirrors the GitLab `build-containers` pipeline type.
+# Builds all four builder container images and pushes them to GHCR.
+# Run this once before first use and whenever a Dockerfile changes.
+
+name: Build Containers
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: build-containers
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.image_name }}
+    runs-on: [self-hosted, kvm]
+    strategy:
+      fail-fast: false
+      matrix:
+        image_name:
+          - context-builder
+          - linux-builder
+          - windows-builder
+          - image-deployer
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Login to GHCR
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | \
+            podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build and push ${{ matrix.image_name }}
+        run: |
+          IMAGE="ghcr.io/${{ github.repository }}/${{ matrix.image_name }}"
+          podman build -t "$IMAGE" -f "containers/${{ matrix.image_name }}.dockerfile"
+          podman push "$IMAGE"

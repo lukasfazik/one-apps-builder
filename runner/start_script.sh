@@ -23,9 +23,9 @@ if [ ! -f "$READY_FILE" ]; then
     # ── System update ──────────────────────────────────────────────────────────
     sudo apt-get update
     sudo DEBIAN_FRONTEND=noninteractive apt-get full-upgrade -y
-    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y unattended-upgrades curl
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y unattended-upgrades curl uidmap
 
-    # ── CI system and user ─────────────────────────────────────────────────────
+    # ── CI system ─────────────────────────────────────────────────────────────
     CI_SYSTEM="${CI_SYSTEM:-gitlab}"
     if [ "$CI_SYSTEM" = "github" ]; then
         CI_USER="github-runner"
@@ -41,7 +41,7 @@ APT::Periodic::Unattended-Upgrade "1";
 APT::Periodic::AutocleanInterval "7";
 EOF
 
-    # Write the opening of Origins-Pattern (quoted heredoc preserves ${distro_codename} for apt)
+    # Quoted heredoc preserves ${distro_codename} for apt's own substitution engine
     sudo tee /etc/apt/apt.conf.d/52unattended-upgrades-local > /dev/null <<'EOF'
 Unattended-Upgrade::Origins-Pattern {
         "origin=Debian,codename=${distro_codename},label=Debian";
@@ -78,7 +78,7 @@ EOF
         sudo apt-get update
         sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
             docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-        # Disable rootful mode
+        # Disable rootful mode; each CI user runs its own rootless daemon
         sudo systemctl disable --now docker.service docker.socket
         sudo rm /var/run/docker.sock
     else
@@ -86,50 +86,37 @@ EOF
         sudo DEBIAN_FRONTEND=noninteractive apt-get install -y podman podman-compose
     fi
 
-    # ── Create CI user (GitHub runner has no install-time package to do this) ──
-    if [ "$CI_SYSTEM" = "github" ]; then
-        sudo useradd -m -s /bin/bash "$CI_USER"
-    fi
+    # ── CI-specific: user creation → rootless setup → runner install/register ──
+    #
+    # User must exist before usermod/loginctl/systemctl -M, so the CI-specific
+    # section handles all three in the correct order for each system.
 
-    # ── KVM and block device permissions ──────────────────────────────────────
-    # Group ownership of block devices is set to the CI user so that the runner
-    # can write images via qemu-img convert without running as root.
-    sudo tee /etc/udev/rules.d/999-ci-runner.rules > /dev/null <<EOF
-KERNEL=="kvm", MODE="0666"
-SUBSYSTEM=="block", KERNEL=="sd[b-z]*", GROUP="$CI_USER", MODE="0660"
-SUBSYSTEM=="block", KERNEL=="sd[a-z][a-z]*", GROUP="$CI_USER", MODE="0660"
-EOF
-
-    # ── Shared data volume ─────────────────────────────────────────────────────
-    # Both CI systems mount this as -v /mnt/data:/mnt/data in container jobs.
-    sudo mkdir -p /mnt/data
-    sudo chown "$CI_USER":"$CI_USER" /mnt/data
-    sudo chmod 1777 /mnt/data
-
-    # ── Rootless container setup ───────────────────────────────────────────────
-    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y uidmap
-    sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$CI_USER"
-    sudo loginctl enable-linger "$CI_USER"
-
-    if [ "$CONTAINER_ENGINE" = "docker" ]; then
-        sudo -i -u "$CI_USER" dockerd-rootless-setuptool.sh install
-        DOCKER_HOST="unix:///run/user/$(id -u "$CI_USER")/docker.sock"
-    else
-        sudo systemctl -M "$CI_USER@" --user enable --now podman.socket
-        DOCKER_HOST="unix:///run/user/$(id -u "$CI_USER")/podman/podman.sock"
-    fi
-
-    # ── CI-specific runner installation ───────────────────────────────────────
     if [ "$CI_SYSTEM" = "gitlab" ]; then
 
+        # Install GitLab Runner package — this creates the gitlab-runner user/group
         curl -L "https://packages.gitlab.com/install/repositories/runner/gitlab-runner/script.deb.sh" | bash
         sudo apt-get update
         sudo DEBIAN_FRONTEND=noninteractive apt-get install -y gitlab-runner
-        # Remove default service; we install a custom one below
+        # Remove the default system service; we install a custom one below
         sudo gitlab-runner stop
         sudo gitlab-runner uninstall
         sudo systemctl mask gitlab-runner
-        # Register: /mnt/data is consistent between host and container
+
+        # Rootless container setup (user now exists)
+        sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$CI_USER"
+        sudo loginctl enable-linger "$CI_USER"
+        if [ "$CONTAINER_ENGINE" = "docker" ]; then
+            sudo -i -u "$CI_USER" dockerd-rootless-setuptool.sh install
+            DOCKER_HOST="unix:///run/user/$(id -u "$CI_USER")/docker.sock"
+        else
+            sudo systemctl -M "$CI_USER@" --user enable --now podman.socket
+            DOCKER_HOST="unix:///run/user/$(id -u "$CI_USER")/podman/podman.sock"
+        fi
+
+        # Cache directory for GitLab's CI cache volume
+        sudo -i -u "$CI_USER" mkdir -p '$HOME/runner-cache'
+
+        # Register runner; /mnt/data is the same path on host and in containers
         sudo -i -u "$CI_USER" \
             DOCKER_HOST="$DOCKER_HOST" \
             CI_SERVER_TOKEN="$CI_SERVER_TOKEN" \
@@ -148,7 +135,7 @@ EOF
             --working-directory "/home/$CI_USER" \
             --config "/home/$CI_USER/.gitlab-runner/config.toml" \
             --init-user "$CI_USER"
-        # Reset token — original is visible in the VM context
+        # Reset token — the original is visible in the VM context configuration
         sudo -i -u "$CI_USER" gitlab-runner reset-token --all-runners
         if [ -n "$CONCURRENT_JOBS" ]; then
             sudo -i -u "$CI_USER" \
@@ -158,11 +145,24 @@ EOF
 
     else  # github
 
-        # Resolve latest runner release
+        # Create the runner user
+        sudo useradd -m -s /bin/bash "$CI_USER"
+
+        # Rootless container setup (user now exists)
+        sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$CI_USER"
+        sudo loginctl enable-linger "$CI_USER"
+        if [ "$CONTAINER_ENGINE" = "docker" ]; then
+            sudo -i -u "$CI_USER" dockerd-rootless-setuptool.sh install
+            DOCKER_HOST="unix:///run/user/$(id -u "$CI_USER")/docker.sock"
+        else
+            sudo systemctl -M "$CI_USER@" --user enable --now podman.socket
+            DOCKER_HOST="unix:///run/user/$(id -u "$CI_USER")/podman/podman.sock"
+        fi
+
+        # Download and install GitHub Actions runner
         RUNNER_VERSION=$(curl -s "https://api.github.com/repos/actions/runner/releases/latest" | \
             sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p' | head -1)
         RUNNER_DIR="/home/$CI_USER/actions-runner"
-
         sudo -u "$CI_USER" mkdir -p "$RUNNER_DIR"
         sudo -u "$CI_USER" curl -fsSL \
             -o "$RUNNER_DIR/actions-runner.tar.gz" \
@@ -170,7 +170,7 @@ EOF
         sudo -u "$CI_USER" tar xzf "$RUNNER_DIR/actions-runner.tar.gz" -C "$RUNNER_DIR"
         sudo "$RUNNER_DIR/bin/installdependencies.sh"
 
-        # Configure — registration token is single-use and expires, no reset needed
+        # Configure runner; registration tokens are single-use, no reset needed
         sudo -u "$CI_USER" "$RUNNER_DIR/config.sh" \
             --url "$GITHUB_REPO_URL" \
             --token "$GITHUB_RUNNER_TOKEN" \
@@ -183,13 +183,28 @@ EOF
         printf 'VM_ID=%s\nDOCKER_HOST=%s\nDATA_VOLUME_PATH=/mnt/data\nPACKER_CACHE_DIR=/mnt/data/packer_cache\nPACKER_PLUGIN_PATH=/mnt/data/packer_plugins\n' \
             "$VM_ID" "$DOCKER_HOST" | sudo tee -a "$RUNNER_DIR/.env" > /dev/null
 
-        # Install as a system service running as the CI user
+        # Install and enable as a system service running as the CI user
+        # Note: concurrent job count is controlled per-workflow via concurrency groups.
+        # Register multiple runner instances on the same VM for parallelism.
         sudo "$RUNNER_DIR/svc.sh" install "$CI_USER"
-        # Note: concurrent job count is controlled per-workflow via concurrency groups,
-        # not in the runner config. Run multiple registered runners for parallelism.
 
     fi
 
-    # Reboot to apply udev rules and complete upgrades
+    # ── KVM and block device permissions ──────────────────────────────────────
+    # Written after the CI user/group exists so udev can resolve the group name
+    # at next boot. Block devices are restricted to all disks except sda (OS disk).
+    sudo tee /etc/udev/rules.d/999-ci-runner.rules > /dev/null <<EOF
+KERNEL=="kvm", MODE="0666"
+SUBSYSTEM=="block", KERNEL=="sd[b-z]*", GROUP="$CI_USER", MODE="0660"
+SUBSYSTEM=="block", KERNEL=="sd[a-z][a-z]*", GROUP="$CI_USER", MODE="0660"
+EOF
+
+    # ── Shared data volume ─────────────────────────────────────────────────────
+    # Both CI systems reference /mnt/data with the same path inside containers
+    # (-v /mnt/data:/mnt/data), so no path translation is needed.
+    sudo mkdir -p /mnt/data
+    sudo chmod 1777 /mnt/data
+
+    # Reboot to apply udev rules and finish pending upgrades
     sudo shutdown -r +1
 fi

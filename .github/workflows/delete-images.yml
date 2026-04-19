@@ -1,0 +1,81 @@
+# Copyright 2025 Lukáš Fázik
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Mirrors the GitLab `delete-images-job` (when: manual).
+#
+# Finds all OpenNebula VM templates and images tagged with the given
+# run ID and commit SHA, then permanently deletes them. This is the
+# equivalent of the manual confirmation gate in GitLab CI.
+#
+# Required inputs:
+#   run_id     — the GitHub run ID of the build-images pipeline that
+#                created the images (corresponds to CI_PIPELINE_ID)
+#   commit_sha — the full Git commit SHA of that run
+#
+# Protect this workflow with an Actions environment named "delete-images"
+# and add required reviewers to enforce a manual approval gate.
+
+name: Delete Images
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Run ID of the build-images pipeline that created the images"
+        required: true
+      commit_sha:
+        description: "Full Git commit SHA of the build pipeline"
+        required: true
+      debug:
+        description: "Enable debug/verbose output"
+        type: boolean
+        default: false
+
+# Prevent concurrent deletion runs
+concurrency:
+  group: delete-images
+  cancel-in-progress: false
+
+jobs:
+  delete-images:
+    name: Delete images from OpenNebula
+    runs-on: [self-hosted, kvm]
+    # Set up an Actions environment named "delete-images" with required reviewers
+    # to enforce a manual approval gate (equivalent to GitLab's manual_confirmation).
+    environment: delete-images
+    container:
+      image: ghcr.io/${{ github.repository }}/image-deployer
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --user root
+    env:
+      ONE_XMLRPC: ${{ secrets.ONE_XMLRPC }}
+      CI_PIPELINE_ID: ${{ inputs.run_id }}
+      CI_COMMIT_SHA: ${{ inputs.commit_sha }}
+      DEBUG: ${{ inputs.debug }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup OpenNebula credentials
+        env:
+          ONE_AUTH_CONTENT: ${{ secrets.ONE_AUTH }}
+        run: |
+          mkdir -p /root/.one
+          echo "$ONE_AUTH_CONTENT" > /root/.one/one_auth
+          chmod 600 /root/.one/one_auth
+
+      - name: Delete images and templates from OpenNebula
+        run: ./delete_images.py

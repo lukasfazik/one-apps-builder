@@ -1,0 +1,472 @@
+# Copyright 2025 Lukáš Fázik
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Mirrors the GitLab `build-images` pipeline type.
+#
+# Stage mapping:
+#   prepare-dependencies  → build-context-linux / build-context-windows / download-virtio-drivers
+#   build-images          → build-linux-images / build-windows-images
+#   deploy-images         → deploy-images
+#   cleanup               → cleanup
+#
+# Variable mapping:
+#   $CI_PIPELINE_ID  → github.run_id
+#   $CI_JOB_ID       → github.run_id + strategy.job-index
+#   $CI_COMMIT_SHA   → github.sha
+#   $CI_REGISTRY_IMAGE → ghcr.io/OWNER/REPO
+#
+# Container jobs use Podman via DOCKER_HOST (set in runner .env by start_script.sh).
+# Each container that needs KVM or /dev access declares it via `options:`.
+#
+# Submodule access: if the one-apps submodule is on a private external server,
+# add its SSH deploy key as the SUBMODULE_SSH_KEY repository secret and add
+# the host's public key fingerprint to SUBMODULE_SSH_KNOWN_HOSTS. The workflow
+# will configure the SSH agent automatically when the secret is present.
+
+name: Build Images
+
+on:
+  workflow_dispatch:
+    inputs:
+      distro_name:
+        description: "Distribution name (e.g. ubuntu, debian, windows)"
+        required: true
+      distro_versions:
+        description: 'Versions as JSON array — e.g. ["22.04","20.04"] or ["12","13"]'
+        default: '[""]'
+        required: false
+      distro_editions:
+        description: 'Editions as JSON array — e.g. ["","min"] or ["Pro","Enterprise"]. Use [""] when no edition.'
+        default: '[""]'
+        required: false
+      remove_artefacts:
+        description: "Remove build artefacts from runner after deployment"
+        type: boolean
+        default: true
+      image_datastore_id:
+        description: "OpenNebula datastore ID for the images"
+        default: "100"
+        required: false
+      image_name_prefix:
+        description: "Prefix for image and template names in OpenNebula"
+        default: ""
+        required: false
+      image_name_suffix:
+        description: "Suffix for image and template names in OpenNebula (default: run ID)"
+        default: ""
+        required: false
+      debug:
+        description: "Enable debug/verbose output"
+        type: boolean
+        default: false
+  schedule:
+    # Scheduled builds use repository variables instead of inputs.
+    # Set DISTRO_NAME, DISTRO_VERSIONS, DISTRO_EDITIONS (and optionally
+    # IMAGE_DATASTORE_ID, IMAGE_NAME_PREFIX, REMOVE_ARTEFACTS, DEBUG)
+    # as Actions repository variables to configure scheduled runs.
+    - cron: "0 2 * * 0"  # Weekly, Sunday 02:00 UTC — adjust as needed
+
+# Only one build pipeline runs at a time to prevent lock-file contention
+# on the shared /mnt/data volume and the OpenNebula block device.
+concurrency:
+  group: build-images
+  cancel-in-progress: false
+
+jobs:
+  # ── Setup ──────────────────────────────────────────────────────────────────
+  # Resolves effective parameter values from workflow inputs (manual trigger)
+  # or repository variables (scheduled trigger), then passes them as job outputs
+  # so all downstream jobs can reference a single source of truth.
+  setup:
+    name: Resolve parameters
+    runs-on: [self-hosted, kvm]
+    outputs:
+      distro_name: ${{ steps.params.outputs.distro_name }}
+      distro_versions: ${{ steps.params.outputs.distro_versions }}
+      distro_editions: ${{ steps.params.outputs.distro_editions }}
+      is_windows: ${{ steps.params.outputs.is_windows }}
+      remove_artefacts: ${{ steps.params.outputs.remove_artefacts }}
+      image_datastore_id: ${{ steps.params.outputs.image_datastore_id }}
+      image_name_prefix: ${{ steps.params.outputs.image_name_prefix }}
+      image_name_suffix: ${{ steps.params.outputs.image_name_suffix }}
+      debug: ${{ steps.params.outputs.debug }}
+    steps:
+      - name: Resolve effective parameters
+        id: params
+        env:
+          INPUT_DISTRO_NAME: ${{ inputs.distro_name }}
+          INPUT_DISTRO_VERSIONS: ${{ inputs.distro_versions }}
+          INPUT_DISTRO_EDITIONS: ${{ inputs.distro_editions }}
+          INPUT_REMOVE_ARTEFACTS: ${{ inputs.remove_artefacts }}
+          INPUT_IMAGE_DATASTORE_ID: ${{ inputs.image_datastore_id }}
+          INPUT_IMAGE_NAME_PREFIX: ${{ inputs.image_name_prefix }}
+          INPUT_IMAGE_NAME_SUFFIX: ${{ inputs.image_name_suffix }}
+          INPUT_DEBUG: ${{ inputs.debug }}
+          VAR_DISTRO_NAME: ${{ vars.DISTRO_NAME }}
+          VAR_DISTRO_VERSIONS: ${{ vars.DISTRO_VERSIONS }}
+          VAR_DISTRO_EDITIONS: ${{ vars.DISTRO_EDITIONS }}
+          VAR_REMOVE_ARTEFACTS: ${{ vars.REMOVE_ARTEFACTS }}
+          VAR_IMAGE_DATASTORE_ID: ${{ vars.IMAGE_DATASTORE_ID }}
+          VAR_IMAGE_NAME_PREFIX: ${{ vars.IMAGE_NAME_PREFIX }}
+          VAR_DEBUG: ${{ vars.DEBUG }}
+          GH_RUN_ID: ${{ github.run_id }}
+        run: |
+          DISTRO_NAME="${INPUT_DISTRO_NAME:-${VAR_DISTRO_NAME:-}}"
+          DISTRO_VERSIONS="${INPUT_DISTRO_VERSIONS:-${VAR_DISTRO_VERSIONS:-'[""]'}}"
+          DISTRO_EDITIONS="${INPUT_DISTRO_EDITIONS:-${VAR_DISTRO_EDITIONS:-'[""]'}}"
+          REMOVE_ARTEFACTS="${INPUT_REMOVE_ARTEFACTS:-${VAR_REMOVE_ARTEFACTS:-true}}"
+          IMAGE_DATASTORE_ID="${INPUT_IMAGE_DATASTORE_ID:-${VAR_IMAGE_DATASTORE_ID:-100}}"
+          IMAGE_NAME_PREFIX="${INPUT_IMAGE_NAME_PREFIX:-${VAR_IMAGE_NAME_PREFIX:-}}"
+          DEBUG="${INPUT_DEBUG:-${VAR_DEBUG:-false}}"
+
+          if [ -z "$INPUT_IMAGE_NAME_SUFFIX" ]; then
+            IMAGE_NAME_SUFFIX=" $GH_RUN_ID"
+          else
+            IMAGE_NAME_SUFFIX="$INPUT_IMAGE_NAME_SUFFIX"
+          fi
+
+          IS_WINDOWS="false"
+          [ "$DISTRO_NAME" = "windows" ] && IS_WINDOWS="true"
+
+          echo "distro_name=$DISTRO_NAME"             >> "$GITHUB_OUTPUT"
+          echo "distro_versions=$DISTRO_VERSIONS"     >> "$GITHUB_OUTPUT"
+          echo "distro_editions=$DISTRO_EDITIONS"     >> "$GITHUB_OUTPUT"
+          echo "is_windows=$IS_WINDOWS"               >> "$GITHUB_OUTPUT"
+          echo "remove_artefacts=$REMOVE_ARTEFACTS"   >> "$GITHUB_OUTPUT"
+          echo "image_datastore_id=$IMAGE_DATASTORE_ID" >> "$GITHUB_OUTPUT"
+          echo "image_name_prefix=$IMAGE_NAME_PREFIX" >> "$GITHUB_OUTPUT"
+          echo "image_name_suffix=$IMAGE_NAME_SUFFIX" >> "$GITHUB_OUTPUT"
+          echo "debug=$DEBUG"                         >> "$GITHUB_OUTPUT"
+
+  # ── prepare-dependencies: Linux context ────────────────────────────────────
+  build-context-linux:
+    name: Build Linux addon context
+    needs: [setup]
+    if: needs.setup.outputs.is_windows == 'false'
+    runs-on: [self-hosted, kvm]
+    container:
+      image: ghcr.io/${{ github.repository }}/context-builder
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: -v /mnt/data:/mnt/data
+    env:
+      CONTEXT_LINUX_OUT: /mnt/data/${{ github.run_id }}/context-linux-out
+      DEBUG: ${{ needs.setup.outputs.debug }}
+    steps:
+      - name: Configure SSH for submodule access
+        if: ${{ secrets.SUBMODULE_SSH_KEY != '' }}
+        env:
+          SSH_KEY: ${{ secrets.SUBMODULE_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SUBMODULE_SSH_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$SSH_KEY" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          if [ -n "$SSH_KNOWN_HOSTS" ]; then
+            echo "$SSH_KNOWN_HOSTS" >> ~/.ssh/known_hosts
+          else
+            ssh-keyscan gitlab.fi.muni.cz >> ~/.ssh/known_hosts 2>/dev/null
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Cache addon context
+        uses: actions/cache@v4
+        with:
+          path: one-apps/context-*/out/*
+          key: addon-context-cache-${{ hashFiles('one-apps/context-*/**') }}
+          restore-keys: addon-context-cache-
+
+      - name: Build Linux context packages
+        run: |
+          if [ "$DEBUG" = "true" ]; then VERBOSE=1; else VERBOSE=0; fi
+          mkdir -p "$CONTEXT_LINUX_OUT"
+          make -C one-apps context-linux VERBOSE="$VERBOSE"
+          cp -R one-apps/context-linux/out/* "$CONTEXT_LINUX_OUT"
+
+  # ── prepare-dependencies: Windows context ──────────────────────────────────
+  build-context-windows:
+    name: Build Windows addon context
+    needs: [setup]
+    if: needs.setup.outputs.is_windows == 'true'
+    runs-on: [self-hosted, kvm]
+    container:
+      image: ghcr.io/${{ github.repository }}/context-builder
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: -v /mnt/data:/mnt/data
+    env:
+      CONTEXT_WINDOWS_OUT: /mnt/data/${{ github.run_id }}/context-windows-out
+      DEBUG: ${{ needs.setup.outputs.debug }}
+    steps:
+      - name: Configure SSH for submodule access
+        if: ${{ secrets.SUBMODULE_SSH_KEY != '' }}
+        env:
+          SSH_KEY: ${{ secrets.SUBMODULE_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SUBMODULE_SSH_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$SSH_KEY" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          if [ -n "$SSH_KNOWN_HOSTS" ]; then
+            echo "$SSH_KNOWN_HOSTS" >> ~/.ssh/known_hosts
+          else
+            ssh-keyscan gitlab.fi.muni.cz >> ~/.ssh/known_hosts 2>/dev/null
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Cache addon context
+        uses: actions/cache@v4
+        with:
+          path: one-apps/context-*/out/*
+          key: addon-context-cache-${{ hashFiles('one-apps/context-*/**') }}
+          restore-keys: addon-context-cache-
+
+      - name: Build Windows context packages
+        run: |
+          if [ "$DEBUG" = "true" ]; then VERBOSE=1; else VERBOSE=0; fi
+          mkdir -p "$CONTEXT_WINDOWS_OUT"
+          make -C one-apps context-windows VERBOSE="$VERBOSE"
+          cp -R one-apps/context-windows/out/* "$CONTEXT_WINDOWS_OUT"
+
+  # ── prepare-dependencies: VirtIO drivers ───────────────────────────────────
+  download-virtio-drivers:
+    name: Download VirtIO drivers
+    needs: [setup]
+    if: needs.setup.outputs.is_windows == 'true'
+    runs-on: [self-hosted, kvm]
+    env:
+      VIRTIO_ISO_PATH: /mnt/data/virtio-win.iso
+      DEBUG: ${{ needs.setup.outputs.debug }}
+    steps:
+      # VirtIO ISO is large (~500 MB); cache it on the runner to avoid
+      # re-downloading on every Windows build.
+      - name: Cache VirtIO drivers
+        id: virtio-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.VIRTIO_ISO_PATH }}
+          key: virtio-drivers-cache
+
+      - name: Download VirtIO ISO
+        if: steps.virtio-cache.outputs.cache-hit != 'true'
+        run: |
+          if [ "$DEBUG" = "true" ]; then VERBOSE_FLAG="-v"; fi
+          curl $VERBOSE_FLAG -fsSL -R \
+            -o "$VIRTIO_ISO_PATH" \
+            --time-cond "$VIRTIO_ISO_PATH" \
+            'https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/latest-virtio/virtio-win.iso'
+
+  # ── build-images: Linux ────────────────────────────────────────────────────
+  build-linux-images:
+    name: "Build ${{ needs.setup.outputs.distro_name }}${{ matrix.distro_ver }}${{ matrix.distro_edition }}"
+    needs: [setup, build-context-linux]
+    if: needs.setup.outputs.is_windows == 'false'
+    runs-on: [self-hosted, kvm]
+    strategy:
+      fail-fast: false
+      matrix:
+        distro_ver: ${{ fromJson(needs.setup.outputs.distro_versions) }}
+        distro_edition: ${{ fromJson(needs.setup.outputs.distro_editions) }}
+    container:
+      image: ghcr.io/${{ github.repository }}/linux-builder
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --device /dev/kvm -v /mnt/data:/mnt/data
+    env:
+      DISTRO_NAME: ${{ needs.setup.outputs.distro_name }}
+      DISTRO_VER: ${{ matrix.distro_ver }}
+      DISTRO_EDITION: ${{ matrix.distro_edition }}
+      DIR_EXPORT: /mnt/data/${{ github.run_id }}/export
+      DIR_BUILD: /mnt/data/${{ github.run_id }}/build
+      CONTEXT_LINUX_OUT: /mnt/data/${{ github.run_id }}/context-linux-out
+      PACKER_CACHE_DIR: /mnt/data/packer_cache
+      PACKER_PLUGIN_PATH: /mnt/data/packer_plugins
+      DEBUG: ${{ needs.setup.outputs.debug }}
+    steps:
+      - name: Configure SSH for submodule access
+        if: ${{ secrets.SUBMODULE_SSH_KEY != '' }}
+        env:
+          SSH_KEY: ${{ secrets.SUBMODULE_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SUBMODULE_SSH_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$SSH_KEY" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          if [ -n "$SSH_KNOWN_HOSTS" ]; then
+            echo "$SSH_KNOWN_HOSTS" >> ~/.ssh/known_hosts
+          else
+            ssh-keyscan gitlab.fi.muni.cz >> ~/.ssh/known_hosts 2>/dev/null
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Restore context packages
+        run: |
+          mkdir -p one-apps/context-linux/out
+          cp -rf "$CONTEXT_LINUX_OUT"/. one-apps/context-linux/out/
+
+      - name: Build image
+        run: |
+          if [ "$DEBUG" = "true" ]; then PACKER_LOG=1; VERBOSE=1; else PACKER_LOG=0; VERBOSE=0; fi
+          make -C one-apps "${DISTRO_NAME}${DISTRO_VER}${DISTRO_EDITION}" \
+            DIR_EXPORT="$DIR_EXPORT" \
+            DIR_BUILD="$DIR_BUILD" \
+            PACKER_LOG="$PACKER_LOG" \
+            PACKER_HEADLESS=true \
+            VERBOSE="$VERBOSE"
+
+  # ── build-images: Windows ──────────────────────────────────────────────────
+  build-windows-images:
+    name: "Build ${{ needs.setup.outputs.distro_name }}${{ matrix.distro_ver }}${{ matrix.distro_edition }}"
+    needs: [setup, build-context-windows, download-virtio-drivers]
+    if: needs.setup.outputs.is_windows == 'true'
+    runs-on: [self-hosted, kvm]
+    strategy:
+      fail-fast: false
+      matrix:
+        distro_ver: ${{ fromJson(needs.setup.outputs.distro_versions) }}
+        distro_edition: ${{ fromJson(needs.setup.outputs.distro_editions) }}
+    container:
+      image: ghcr.io/${{ github.repository }}/windows-builder
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --device /dev/kvm -v /mnt/data:/mnt/data
+    env:
+      DISTRO_NAME: ${{ needs.setup.outputs.distro_name }}
+      DISTRO_VER: ${{ matrix.distro_ver }}
+      DISTRO_EDITION: ${{ matrix.distro_edition }}
+      DIR_EXPORT: /mnt/data/${{ github.run_id }}/export
+      DIR_BUILD: /mnt/data/${{ github.run_id }}/build
+      CONTEXT_WINDOWS_OUT: /mnt/data/${{ github.run_id }}/context-windows-out
+      VIRTIO_ISO_SRC: /mnt/data/virtio-win.iso
+      PACKER_CACHE_DIR: /mnt/data/packer_cache
+      PACKER_PLUGIN_PATH: /mnt/data/packer_plugins
+      DEBUG: ${{ needs.setup.outputs.debug }}
+    steps:
+      - name: Configure SSH for submodule access
+        if: ${{ secrets.SUBMODULE_SSH_KEY != '' }}
+        env:
+          SSH_KEY: ${{ secrets.SUBMODULE_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SUBMODULE_SSH_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$SSH_KEY" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          if [ -n "$SSH_KNOWN_HOSTS" ]; then
+            echo "$SSH_KNOWN_HOSTS" >> ~/.ssh/known_hosts
+          else
+            ssh-keyscan gitlab.fi.muni.cz >> ~/.ssh/known_hosts 2>/dev/null
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Restore context packages and VirtIO ISO
+        run: |
+          mkdir -p one-apps/context-windows/out
+          cp -rf "$CONTEXT_WINDOWS_OUT"/. one-apps/context-windows/out/
+          mkdir -p one-apps/packer/windows/iso
+          cp "$VIRTIO_ISO_SRC" one-apps/packer/windows/iso/virtio-win.iso
+
+      - name: Build image
+        run: |
+          if [ "$DEBUG" = "true" ]; then PACKER_LOG=1; VERBOSE=1; else PACKER_LOG=0; VERBOSE=0; fi
+          make -C one-apps "${DISTRO_NAME}${DISTRO_VER}${DISTRO_EDITION}" \
+            DIR_EXPORT="$DIR_EXPORT" \
+            DIR_BUILD="$DIR_BUILD" \
+            PACKER_LOG="$PACKER_LOG" \
+            PACKER_HEADLESS=true \
+            VERBOSE="$VERBOSE"
+
+  # ── deploy-images ──────────────────────────────────────────────────────────
+  deploy-images:
+    name: "Deploy ${{ needs.setup.outputs.distro_name }}${{ matrix.distro_ver }}${{ matrix.distro_edition }}"
+    needs: [setup, build-linux-images, build-windows-images]
+    # Run if at least one build job succeeded (the other is skipped)
+    if: |
+      always() &&
+      (needs.build-linux-images.result == 'success' || needs.build-windows-images.result == 'success')
+    runs-on: [self-hosted, kvm]
+    strategy:
+      # Serial deployment avoids races on the shared lock file and block device
+      max-parallel: 1
+      matrix:
+        distro_ver: ${{ fromJson(needs.setup.outputs.distro_versions) }}
+        distro_edition: ${{ fromJson(needs.setup.outputs.distro_editions) }}
+    container:
+      image: ghcr.io/${{ github.repository }}/image-deployer
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      # root required for block-device writes; /dev mounted as /host_dev
+      options: --user root -v /dev:/host_dev -v /mnt/data:/mnt/data
+    env:
+      DISTRO_NAME: ${{ needs.setup.outputs.distro_name }}
+      DISTRO_VER: ${{ matrix.distro_ver }}
+      DISTRO_EDITION: ${{ matrix.distro_edition }}
+      DIR_EXPORT: /mnt/data/${{ github.run_id }}/export
+      DIR_DEV: /host_dev/
+      LOCK_FILE_PATH: /mnt/data/one.lock
+      IMAGE_DATASTORE_ID: ${{ needs.setup.outputs.image_datastore_id }}
+      IMAGE_NAME_PREFIX: ${{ needs.setup.outputs.image_name_prefix }}
+      IMAGE_NAME_SUFFIX: ${{ needs.setup.outputs.image_name_suffix }}
+      DEBUG: ${{ needs.setup.outputs.debug }}
+      ONE_XMLRPC: ${{ secrets.ONE_XMLRPC }}
+      CI_PIPELINE_ID: ${{ github.run_id }}
+      CI_JOB_ID: ${{ github.run_id }}-${{ strategy.job-index }}
+      CI_COMMIT_SHA: ${{ github.sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup OpenNebula credentials
+        env:
+          ONE_AUTH_CONTENT: ${{ secrets.ONE_AUTH }}
+        run: |
+          mkdir -p /root/.one
+          echo "$ONE_AUTH_CONTENT" > /root/.one/one_auth
+          chmod 600 /root/.one/one_auth
+
+      - name: Deploy image to OpenNebula
+        run: ./deploy_image.py
+
+  # ── cleanup ────────────────────────────────────────────────────────────────
+  cleanup:
+    name: Remove build artefacts
+    needs: [setup, deploy-images]
+    if: |
+      always() &&
+      needs.deploy-images.result == 'success' &&
+      needs.setup.outputs.remove_artefacts == 'true'
+    runs-on: [self-hosted, kvm]
+    steps:
+      - name: Remove per-run data
+        run: rm -rf "/mnt/data/${{ github.run_id }}"
