@@ -24,7 +24,7 @@ RUN apt-get update && apt-get full-upgrade -y && \
     apt-get update && apt-get install -y --no-install-recommends \
     make cloud-utils qemu-utils qemu-system-x86 ovmf \
     libguestfs-tools linux-image-amd64 packer && \
-    apt-get purge --auto-remove -y lsb-release && \
+    apt-get purge --auto-remove -y curl gnupg lsb-release && \
     apt-get clean && \
     useradd -m -s /bin/bash user && \
     rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /var/cache/*

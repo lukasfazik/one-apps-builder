@@ -116,6 +116,11 @@ EOF
         # Cache directory for GitLab's CI cache volume
         sudo -i -u "$CI_USER" mkdir -p '$HOME/runner-cache'
 
+        # Strip the unix:// scheme to get the filesystem socket path.
+        # Mounting this as /var/run/docker.sock lets jobs use the host engine
+        # via docker CLI without nested Podman/Docker (which fails rootless).
+        SOCKET_PATH="${DOCKER_HOST#unix://}"
+
         # Register runner; /mnt/data is the same path on host and in containers
         sudo -i -u "$CI_USER" \
             DOCKER_HOST="$DOCKER_HOST" \
@@ -127,6 +132,8 @@ EOF
                 --docker-image alpine:latest \
                 --docker-devices "/dev/kvm" \
                 --env "VM_ID=$VM_ID" \
+                --env "DOCKER_HOST=unix:///var/run/docker.sock" \
+                --docker-volumes "$SOCKET_PATH:/var/run/docker.sock" \
                 --docker-volumes "/dev/:/host_dev/" \
                 --docker-volumes "/mnt/data:/mnt/data" \
                 --docker-volumes '$HOME/runner-cache:/cache'

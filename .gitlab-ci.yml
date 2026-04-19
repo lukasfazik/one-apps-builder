@@ -95,12 +95,12 @@ build-containers-job:
   stage: build-containers
   rules:
     - if: '"$[[ inputs.pipeline_type ]]" == "build-containers"'
-  image:
-    name: quay.io/podman/stable
-    docker:
-      user: podman
-  variables:
-    FULL_IMAGE_NAME: $CI_REGISTRY_IMAGE/$IMAGE_NAME
+  # docker:cli is Alpine + Docker CLI only (~50 MB, no daemon).
+  # It talks to the host engine via the socket mounted at /var/run/docker.sock
+  # by the runner, which works for both Podman and Docker hosts because both
+  # expose a Docker-compatible API. This avoids nested Podman-in-Docker which
+  # fails under rootless execution.
+  image: docker:cli
   parallel:
     matrix:
     - IMAGE_NAME:
@@ -109,10 +109,10 @@ build-containers-job:
         - windows-builder
         - image-deployer
   before_script:
-    - echo "$CI_REGISTRY_PASSWORD" | podman login "$CI_REGISTRY" -u "$CI_REGISTRY_USER" --password-stdin
+    - echo "$CI_REGISTRY_PASSWORD" | docker login "$CI_REGISTRY" -u "$CI_REGISTRY_USER" --password-stdin
   script:
-    - podman build -t "$FULL_IMAGE_NAME" -f "containers/$IMAGE_NAME.dockerfile"
-    - podman push "$FULL_IMAGE_NAME"
+    - docker build -t "$CI_REGISTRY_IMAGE/$IMAGE_NAME" -f "containers/$IMAGE_NAME.dockerfile" .
+    - docker push "$CI_REGISTRY_IMAGE/$IMAGE_NAME"
 
 .build-addon-context-job:
   image: $CI_REGISTRY_IMAGE/context-builder
