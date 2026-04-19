@@ -1,11 +1,11 @@
 # Copyright 2025 Lukáš Fázik
-# 
+#
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
-# 
+#
 #     http://www.apache.org/licenses/LICENSE-2.0
-# 
+#
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -14,8 +14,11 @@
 
 NAME = "one-apps-builder"
 CONTEXT = [
+  CI_SYSTEM = "$CI_SYSTEM",
   CI_SERVER_TOKEN = "$CI_SERVER_TOKEN",
   CI_SERVER_URL = "$CI_SERVER_URL",
+  GITHUB_RUNNER_TOKEN = "$GITHUB_RUNNER_TOKEN",
+  GITHUB_REPO_URL = "$GITHUB_REPO_URL",
   CONCURRENT_JOBS = "$CONCURRENT_JOBS",
   CONTAINER_ENGINE = "$CONTAINER_ENGINE",
   CRYPTED_PASSWORD = "$USER[CRYPTED_PASSWORD]",
@@ -59,7 +62,7 @@ HOT_RESIZE = [
   CPU_HOT_ADD_ENABLED = "YES",
   MEMORY_HOT_ADD_ENABLED = "YES" ]
 HYPERVISOR = "kvm"
-INPUTS_ORDER = "CI_SERVER_URL,CI_SERVER_TOKEN,CONTAINER_ENGINE"
+INPUTS_ORDER = "CI_SYSTEM,CI_SERVER_URL,CI_SERVER_TOKEN,GITHUB_REPO_URL,GITHUB_RUNNER_TOKEN,CONTAINER_ENGINE,CONCURRENT_JOBS"
 LOGO = "images/logos/debian.png"
 MEMORY = "768"
 MEMORY_MAX = "524288"
@@ -79,9 +82,12 @@ OS = [
   SD_DISK_BUS = "scsi" ]
 SCHED_REQUIREMENTS = "(HYPERVISOR=kvm)"
 USER_INPUTS = [
-  CI_SERVER_TOKEN = "M|password|Gitlab runner token| |",
-  CI_SERVER_URL = "M|text|Gitlab CI server url| |https://gitlab.fi.muni.cz",
+  CI_SYSTEM = "M|list|CI system|gitlab,github|gitlab",
+  CI_SERVER_TOKEN = "O|password|GitLab runner token (required for gitlab)| |",
+  CI_SERVER_URL = "O|text|GitLab CI server URL (required for gitlab)| |https://gitlab.example.com",
+  GITHUB_RUNNER_TOKEN = "O|password|GitHub runner registration token (required for github)| |",
+  GITHUB_REPO_URL = "O|text|GitHub repository or organisation URL (required for github)| |https://github.com/org/repo",
   CONCURRENT_JOBS = "O|number|Number of concurrent jobs to run| |1",
-  CONTAINER_ENGINE = "M|list|Container Engine|podman,docker|podman" ]
+  CONTAINER_ENGINE = "M|list|Container engine|podman,docker|podman" ]
 VCPU = "1"
 VCPU_MAX = "256"

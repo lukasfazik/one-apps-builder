@@ -1,13 +1,13 @@
 #!/bin/sh
 
 # Copyright 2025 Lukáš Fázik
-# 
+#
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
-# 
+#
 #     http://www.apache.org/licenses/LICENSE-2.0
-# 
+#
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -16,27 +16,43 @@
 
 
 READY_FILE="/root/.runner_ready"
-CI_USER="gitlab-runner"
 
 if [ ! -f "$READY_FILE" ]; then
-    # Touch ready file
     sudo -i touch "$READY_FILE"
-    # Update the system and install dependencies
+
+    # ── System update ──────────────────────────────────────────────────────────
     sudo apt-get update
     sudo DEBIAN_FRONTEND=noninteractive apt-get full-upgrade -y
-    # Install and configure unattended-upgrades
-    sudo DEBIAN_FRONTEND=noninteractive apt-get install unattended-upgrades -y
-    sudo tee /etc/apt/apt.conf.d/20auto-upgrades <<EOF
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y unattended-upgrades curl
+
+    # ── CI system and user ─────────────────────────────────────────────────────
+    CI_SYSTEM="${CI_SYSTEM:-gitlab}"
+    if [ "$CI_SYSTEM" = "github" ]; then
+        CI_USER="github-runner"
+    else
+        CI_SYSTEM="gitlab"
+        CI_USER="gitlab-runner"
+    fi
+
+    # ── Unattended upgrades ────────────────────────────────────────────────────
+    sudo tee /etc/apt/apt.conf.d/20auto-upgrades > /dev/null <<'EOF'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 APT::Periodic::AutocleanInterval "7";
 EOF
-    sudo tee /etc/apt/apt.conf.d/52unattended-upgrades-local <<EOF
+
+    # Write the opening of Origins-Pattern (quoted heredoc preserves ${distro_codename} for apt)
+    sudo tee /etc/apt/apt.conf.d/52unattended-upgrades-local > /dev/null <<'EOF'
 Unattended-Upgrade::Origins-Pattern {
         "origin=Debian,codename=${distro_codename},label=Debian";
         "origin=Debian,codename=${distro_codename},label=Debian-Security";
         "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";
-        "origin=packages.gitlab.com/runner/gitlab-runner,label=gitlab-runner";
+EOF
+    if [ "$CI_SYSTEM" = "gitlab" ]; then
+        echo '        "origin=packages.gitlab.com/runner/gitlab-runner,label=gitlab-runner";' | \
+            sudo tee -a /etc/apt/apt.conf.d/52unattended-upgrades-local > /dev/null
+    fi
+    sudo tee -a /etc/apt/apt.conf.d/52unattended-upgrades-local > /dev/null <<'EOF'
 };
 Unattended-Upgrade::AutoFixInterruptedDpkg "true";
 Unattended-Upgrade::MinimalSteps "true";
@@ -48,68 +64,132 @@ Unattended-Upgrade::Automatic-Reboot-WithUsers "true";
 Unattended-Upgrade::Automatic-Reboot-Time "04:00";
 EOF
     sudo systemctl restart unattended-upgrades
-    # Install container engine
-    if [ "$CONTAINER_ENGINE" = "docker" ];then
-        # Install dependencies
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install ca-certificates curl -y
-        # Add Docker's official GPG key:
+
+    # ── Container engine ───────────────────────────────────────────────────────
+    if [ "$CONTAINER_ENGINE" = "docker" ]; then
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates
         sudo install -m 0755 -d /etc/apt/keyrings
         sudo curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
         sudo chmod a+r /etc/apt/keyrings/docker.asc
-        # Add the Docker repository to Apt sources
         echo \
-        "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian \
-        $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | \
-        sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
-        # Install docker
-        sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin -y
-        # Disable the rootful mode
+            "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian \
+            $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | \
+            sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+        sudo apt-get update
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+        # Disable rootful mode
         sudo systemctl disable --now docker.service docker.socket
         sudo rm /var/run/docker.sock
     else
-        # Install podman
-        sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install podman podman-compose -y
+        sudo apt-get update
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y podman podman-compose
     fi
-    # Add Gitlab repo
-    curl -L "https://packages.gitlab.com/install/repositories/runner/gitlab-runner/script.deb.sh" | bash
-    # Install gitlab runner
-    sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install gitlab-runner -y
-    # Stop and remove the default service
-    sudo gitlab-runner stop
-    sudo gitlab-runner uninstall
-    sudo systemctl mask gitlab-runner
-    # Set /dev/kvm permissions via udev rule (applies after reboot)
-    echo 'KERNEL=="kvm", MODE="0666"' | sudo tee /etc/udev/rules.d/999-gitlab-runner.rules
-    # Set disk permissions via udev rule (applies after reboot)
-    echo 'SUBSYSTEM=="block", KERNEL=="sd[b-z]*", GROUP="gitlab-runner", MODE="0660"' | sudo tee -a /etc/udev/rules.d/999-gitlab-runner.rules
-    echo 'SUBSYSTEM=="block", KERNEL=="sd[a-z][a-z]*", GROUP="gitlab-runner", MODE="0660"' | sudo tee -a /etc/udev/rules.d/999-gitlab-runner.rules
-    # Prepare the user
+
+    # ── Create CI user (GitHub runner has no install-time package to do this) ──
+    if [ "$CI_SYSTEM" = "github" ]; then
+        sudo useradd -m -s /bin/bash "$CI_USER"
+    fi
+
+    # ── KVM and block device permissions ──────────────────────────────────────
+    # Group ownership of block devices is set to the CI user so that the runner
+    # can write images via qemu-img convert without running as root.
+    sudo tee /etc/udev/rules.d/999-ci-runner.rules > /dev/null <<EOF
+KERNEL=="kvm", MODE="0666"
+SUBSYSTEM=="block", KERNEL=="sd[b-z]*", GROUP="$CI_USER", MODE="0660"
+SUBSYSTEM=="block", KERNEL=="sd[a-z][a-z]*", GROUP="$CI_USER", MODE="0660"
+EOF
+
+    # ── Shared data volume ─────────────────────────────────────────────────────
+    # Both CI systems mount this as -v /mnt/data:/mnt/data in container jobs.
+    sudo mkdir -p /mnt/data
+    sudo chown "$CI_USER":"$CI_USER" /mnt/data
+    sudo chmod 1777 /mnt/data
+
+    # ── Rootless container setup ───────────────────────────────────────────────
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y uidmap
     sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$CI_USER"
     sudo loginctl enable-linger "$CI_USER"
-    if [ "$CONTAINER_ENGINE" = "docker" ];then
-        # Enable the rootless Docker mode
-        sudo -i -u gitlab-runner dockerd-rootless-setuptool.sh install
-        export DOCKER_HOST="unix:///run/user/$(id -u $CI_USER)/docker.sock"
+
+    if [ "$CONTAINER_ENGINE" = "docker" ]; then
+        sudo -i -u "$CI_USER" dockerd-rootless-setuptool.sh install
+        DOCKER_HOST="unix:///run/user/$(id -u "$CI_USER")/docker.sock"
     else
-        # Enable the rootless Podman mode
         sudo systemctl -M "$CI_USER@" --user enable --now podman.socket
-        export DOCKER_HOST="unix:///run/user/$(id -u $CI_USER)/podman/podman.sock"
+        DOCKER_HOST="unix:///run/user/$(id -u "$CI_USER")/podman/podman.sock"
     fi
-    # Create the runner data direcotry
-    sudo -i -u "$CI_USER" mkdir -p '$HOME/runner-data'
-    sudo -i -u "$CI_USER" chmod 1777 '$HOME'/runner-data
-    sudo -i -u "$CI_USER" mkdir -p '$HOME/runner-cache'
-    # Configure the runner
-    sudo -i -u "$CI_USER" DOCKER_HOST="$DOCKER_HOST" CI_SERVER_TOKEN="$CI_SERVER_TOKEN" CI_SERVER_URL="$CI_SERVER_URL" \
-            gitlab-runner register --non-interactive --executor "docker" --docker-image alpine:latest --docker-devices "/dev/kvm"  --env "VM_ID=$VM_ID" --docker-volumes "/dev/:/host_dev/" --docker-volumes '$HOME/runner-cache:/cache' --docker-volumes '$HOME/runner-data:/mnt/data'
-    sudo gitlab-runner install --service gitlab-runner-custom --working-directory "/home/$CI_USER" --config "/home/$CI_USER/.gitlab-runner/config.toml" --init-user "$CI_USER"
-    # Reset the runner token because original token is visible in the VM configuration
-    sudo -i -u "$CI_USER" gitlab-runner reset-token --all-runners
-    # Set the number of concurrent jobs
-    if [ -n "$CONCURRENT_JOBS" ]; then
-        sudo -i -u "$CI_USER" sed -i "s/^concurrent = [0-9]*$/concurrent = $CONCURRENT_JOBS/" '$HOME/.gitlab-runner/config.toml'
+
+    # ── CI-specific runner installation ───────────────────────────────────────
+    if [ "$CI_SYSTEM" = "gitlab" ]; then
+
+        curl -L "https://packages.gitlab.com/install/repositories/runner/gitlab-runner/script.deb.sh" | bash
+        sudo apt-get update
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y gitlab-runner
+        # Remove default service; we install a custom one below
+        sudo gitlab-runner stop
+        sudo gitlab-runner uninstall
+        sudo systemctl mask gitlab-runner
+        # Register: /mnt/data is consistent between host and container
+        sudo -i -u "$CI_USER" \
+            DOCKER_HOST="$DOCKER_HOST" \
+            CI_SERVER_TOKEN="$CI_SERVER_TOKEN" \
+            CI_SERVER_URL="$CI_SERVER_URL" \
+            gitlab-runner register \
+                --non-interactive \
+                --executor "docker" \
+                --docker-image alpine:latest \
+                --docker-devices "/dev/kvm" \
+                --env "VM_ID=$VM_ID" \
+                --docker-volumes "/dev/:/host_dev/" \
+                --docker-volumes "/mnt/data:/mnt/data" \
+                --docker-volumes '$HOME/runner-cache:/cache'
+        sudo gitlab-runner install \
+            --service gitlab-runner-custom \
+            --working-directory "/home/$CI_USER" \
+            --config "/home/$CI_USER/.gitlab-runner/config.toml" \
+            --init-user "$CI_USER"
+        # Reset token — original is visible in the VM context
+        sudo -i -u "$CI_USER" gitlab-runner reset-token --all-runners
+        if [ -n "$CONCURRENT_JOBS" ]; then
+            sudo -i -u "$CI_USER" \
+                sed -i "s/^concurrent = [0-9]*$/concurrent = $CONCURRENT_JOBS/" \
+                '$HOME/.gitlab-runner/config.toml'
+        fi
+
+    else  # github
+
+        # Resolve latest runner release
+        RUNNER_VERSION=$(curl -s "https://api.github.com/repos/actions/runner/releases/latest" | \
+            sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p' | head -1)
+        RUNNER_DIR="/home/$CI_USER/actions-runner"
+
+        sudo -u "$CI_USER" mkdir -p "$RUNNER_DIR"
+        sudo -u "$CI_USER" curl -fsSL \
+            -o "$RUNNER_DIR/actions-runner.tar.gz" \
+            "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz"
+        sudo -u "$CI_USER" tar xzf "$RUNNER_DIR/actions-runner.tar.gz" -C "$RUNNER_DIR"
+        sudo "$RUNNER_DIR/bin/installdependencies.sh"
+
+        # Configure — registration token is single-use and expires, no reset needed
+        sudo -u "$CI_USER" "$RUNNER_DIR/config.sh" \
+            --url "$GITHUB_REPO_URL" \
+            --token "$GITHUB_RUNNER_TOKEN" \
+            --unattended \
+            --name "$(hostname)" \
+            --labels "kvm,self-hosted,Linux,X64" \
+            --work "$RUNNER_DIR/_work"
+
+        # Expose runtime environment to all runner jobs via .env
+        printf 'VM_ID=%s\nDOCKER_HOST=%s\nDATA_VOLUME_PATH=/mnt/data\nPACKER_CACHE_DIR=/mnt/data/packer_cache\nPACKER_PLUGIN_PATH=/mnt/data/packer_plugins\n' \
+            "$VM_ID" "$DOCKER_HOST" | sudo tee -a "$RUNNER_DIR/.env" > /dev/null
+
+        # Install as a system service running as the CI user
+        sudo "$RUNNER_DIR/svc.sh" install "$CI_USER"
+        # Note: concurrent job count is controlled per-workflow via concurrency groups,
+        # not in the runner config. Run multiple registered runners for parallelism.
+
     fi
-    # restart the server in one minute
+
+    # Reboot to apply udev rules and complete upgrades
     sudo shutdown -r +1
 fi
