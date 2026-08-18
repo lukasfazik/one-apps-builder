@@ -93,6 +93,8 @@ workflow:
 
 build-containers-job:
   stage: build-containers
+  tags:
+    - shared-fi
   rules:
     - if: '"$[[ inputs.pipeline_type ]]" == "build-containers"'
   image:
